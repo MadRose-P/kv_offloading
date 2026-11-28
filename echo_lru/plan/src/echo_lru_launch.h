@@ -64,7 +64,7 @@ void launch_echo_lru(GM_ADDR htd, GM_ADDR dth, GM_ADDR lru, GM_ADDR freeSlots,
                      GM_ADDR missCount, GM_ADDR missTokens, GM_ADDR missSlots,
                      GM_ADDR workspace, GM_ADDR tiling,
                      uint32_t B, uint32_t topkDim, uint32_t specPositions,
-                     uint32_t blockNum, void* stream);
+                     uint32_t cols, bool compact, uint32_t shards, uint32_t requests, uint32_t blockNum, void* stream);
 
 void launch_echo_lru_init(GM_ADDR htd, GM_ADDR dth, GM_ADDR lru, GM_ADDR freeSlots,
                           GM_ADDR avail, GM_ADDR fifo, GM_ADDR fresh, GM_ADDR initMask,

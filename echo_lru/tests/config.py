@@ -37,16 +37,21 @@ PLAN_UNORDERED_SO = os.environ.get(
     str(ROOT / "plan_unordered" / "build" / "libecho_lru_plan_unordered.so"))
 
 # ---------------------------------------------------------------------------
-# Upstream QLI.
-#   original : torch_npu.npu_quant_lightning_indexer, no extra package needed.
-#   ordered  : the ordered QLI package (third-party, not part of this
-#              repository). Set KV_ORDER_ENV to its set_env.bash and, if the
-#              module name differs, KV_ORDER_MODULE.
+# Upstream QLI V2. Both variants are third-party packages that are not part of
+# this repository.
+#   original : KV_BASE_ENV   -> its set_env.bash
+#   ordered  : KV_ORDER_ENV  -> its set_env.bash
+# bench_unified.py imports the Python packages of these builds; install them
+# into the current Python environment (or override the package names below).
 # ---------------------------------------------------------------------------
-ORDER_ENV = os.environ.get("KV_ORDER_ENV", "/path/to/qli_vendor/bin/set_env.bash")
-ORDER_MODULE = os.environ.get(
-    "KV_ORDER_MODULE",
-    "cann_ops_transformer_qliorder.ops.attention.quant_lightning_indexer_ordered")
+BASE_ENV = os.environ.get("KV_BASE_ENV", "/path/to/qli_v2_base/bin/set_env.bash")
+ORDER_ENV = os.environ.get("KV_ORDER_ENV", "/path/to/qli_v2_ordered/bin/set_env.bash")
+V2_PACKAGES = {
+    "original": os.environ.get("KV_BASE_PACKAGE", "cann_ops_transformer_gptv2base"),
+    "ordered": os.environ.get("KV_ORDER_PACKAGE", "cann_ops_transformer_gptv2ordered"),
+}
+# Token-domain bounds of the comparison operator's host tiling, per MTP.
+NEWOP_MAX_SEQ = {0: 358400, 1: 358400, 3: 1048576}
 
 # ---------------------------------------------------------------------------
 # Candidate matrix

@@ -75,8 +75,17 @@ const at::Tensor& CachedTilingDev(const at::Tensor& like,
   return cache.dev;
 }
 
+// True for the shapes served by the tiled decode (prepare and commit kernels): ordered
+// TopK of 2048, at most 32 requests and 4 positions, capacity 2048..8192, a token
+// domain below 2^24 and speculative invalidation switched off.
+bool DecodeTileShape(int64_t requests, int64_t positions, int64_t topk, int64_t capacity,
+                     int64_t maxToken, bool specEnabled) {
+  return !specEnabled && requests <= 32 && positions <= 4 && topk == 2048 &&
+         capacity >= topk && capacity <= 8192 && maxToken <= (1 << 24);
+}
+
 // Validates shapes, dtypes and the 32-bit indexing limits, then derives the
-// tiling struct.
+// tiling struct. htd may be int16 (compact table) on the tiled decode path.
 ascend_kernel::EchoLruTiling Check(const at::Tensor& pos, const at::Tensor& spl, const at::Tensor& resetMask, const at::Tensor& htd, const at::Tensor& dth, const at::Tensor& lru, const at::Tensor& freeSlots, const at::Tensor& avail, const at::Tensor& fifo, const at::Tensor& fresh, const at::Tensor& curSlots, const at::Tensor& missCount, const at::Tensor& missTokens, const at::Tensor& missSlots, const at::Tensor& workspace, int64_t blocks, bool specEnabled, bool npu) {
 
   TORCH_CHECK(pos.dim() == 2 && pos.size(0) > 0 && pos.size(1) > 0,
@@ -89,13 +98,14 @@ ascend_kernel::EchoLruTiling Check(const at::Tensor& pos, const at::Tensor& spl,
               "echo_lru: pos rows (num_tokens=", tokens,
               ") must be divisible by htd rows (requests=", requests, ")");
   const int64_t positions = tokens / requests;
-
-  TORCH_CHECK(positions == 1 || positions == 2 || positions == 4 || positions == 8,
-              "echo_lru: v3.2 k1-ws supports positions(P) in {1,2,4,8}; got P=",
-              positions, " (fallback = main-branch v3.0 chain)");
   TORCH_CHECK(topk <= 65535, "echo_lru: v3.2 k1-ws requires topk <= 65535 (MrgSort lens domain)");
   TORCH_CHECK(dth.dim() == 2 && dth.size(0) == requests, "echo_lru: invalid dth shape");
   const int64_t capacity = dth.size(1) - 1;
+  const bool tileShape = DecodeTileShape(requests, positions, topk, capacity, maxToken, specEnabled);
+  TORCH_CHECK(positions == 1 || positions == 2 || positions == 4 || (positions == 3 && tileShape) || positions == 8,
+              "echo_lru: unsupported position count for this shape: ", positions);
+  TORCH_CHECK(htd.scalar_type() != at::kShort || tileShape,
+              "echo_lru: int16 HTD requires ordered tiled decode, topk=2048 and capacity=2048..8192");
   TORCH_CHECK(capacity > 0 && capacity <= ascend_kernel::ARGTOPK_B_MAX,
               "echo_lru: capacity must be in [1, 16384]");
 
@@ -133,7 +143,7 @@ ascend_kernel::EchoLruTiling Check(const at::Tensor& pos, const at::Tensor& spl,
   tensor(pos, at::kInt, {tokens, topk}, "pos");
   tensor(spl, at::kInt, {requests}, "spl");
   tensor(resetMask, at::kByte, {requests}, "reset_mask");
-  tensor(htd, at::kInt, {requests, maxToken}, "htd");
+  tensor(htd, htd.scalar_type() == at::kShort ? at::kShort : at::kInt, {requests, maxToken}, "htd");
   tensor(dth, at::kInt, {requests, capacity + 1}, "dth");
 
   tensor(lru, at::kInt, {requests, capacity + ascend_kernel::ECHO_LRU_ROW_PAD}, "lru");
@@ -177,25 +187,33 @@ void EchoMeta(const at::Tensor& pos, const at::Tensor& spl, const at::Tensor& re
   Check(pos, spl, resetMask, htd, dth, lru, freeSlots, avail, fifo, fresh, curSlots, missCount, missTokens, missSlots, workspace, blocks, specEnabled, false);
 }
 
-// NPU implementation: launches kernel 1 and kernel 2.
+// NPU implementation. On the tiled decode path it launches the prepare and
+// commit kernels; otherwise kernel 1 and kernel 2.
 void EchoNpu(const at::Tensor& pos, const at::Tensor& spl, const at::Tensor& resetMask, const at::Tensor& htd, const at::Tensor& dth, const at::Tensor& lru, const at::Tensor& freeSlots, const at::Tensor& avail, const at::Tensor& fifo, const at::Tensor& fresh, const at::Tensor& curSlots, const at::Tensor& missCount, const at::Tensor& missTokens, const at::Tensor& missSlots, const at::Tensor& workspace, int64_t blocks, bool specEnabled) {
   const c10::OptionalDeviceGuard guard(pos.device());
   const auto tiling = Check(pos, spl, resetMask, htd, dth, lru, freeSlots, avail, fifo, fresh, curSlots, missCount, missTokens, missSlots, workspace, blocks, specEnabled, true);
-  TORCH_CHECK(blocks <= CachedCoreCount(), "echo_lru: block count exceeds available vector cores");
-  const at::Tensor& tilingDev = CachedTilingDev(pos, tiling);
+  const auto vectorCores = CachedCoreCount();
+  TORCH_CHECK(blocks <= vectorCores, "echo_lru: block count exceeds available vector cores");
+  const bool compact = htd.scalar_type() == at::kShort;
+  const bool tiled = DecodeTileShape(tiling.numRequests, tiling.specPositions, tiling.topkDim,
+                                     tiling.topkBufferB, tiling.maxModelLenP1, specEnabled);
+  const uint32_t shards = tiled ? std::max<int64_t>(1, vectorCores / tiling.numRequests) : 0;
+  at::Tensor tilingDev;
+  if (!tiled) tilingDev = CachedTilingDev(pos, tiling);
   auto stream = c10_npu::getCurrentNPUStream().stream(false);
 
   auto launch = [=]() -> int {
-    launch_echo_lru(htd.data_ptr<int32_t>(), dth.data_ptr<int32_t>(), lru.data_ptr<int32_t>(),
+    launch_echo_lru(htd.data_ptr(), dth.data_ptr<int32_t>(), lru.data_ptr<int32_t>(),
                     freeSlots.data_ptr<int32_t>(), avail.data_ptr<int32_t>(), fifo.data_ptr<int32_t>(),
                     pos.data_ptr<int32_t>(), spl.data_ptr<int32_t>(),
                     resetMask.data_ptr<uint8_t>(),
                     fresh.data_ptr<uint8_t>(),
                     curSlots.data_ptr<int32_t>(), missCount.data_ptr<int32_t>(),
                     missTokens.data_ptr<int32_t>(), missSlots.data_ptr<int32_t>(),
-                    workspace.data_ptr(), tilingDev.data_ptr(),
+                    workspace.data_ptr(), tiled ? nullptr : tilingDev.data_ptr(),
                     tiling.topkBufferB, tiling.topkDim, tiling.specPositions,
-                    blocks, reinterpret_cast<void*>(stream));
+                    tiling.maxModelLenP1, compact, shards, tiling.numRequests, blocks, reinterpret_cast<void*>(stream));
+    if (shards != 0) return 0;
 
     launch_echo_v2_kernel2(lru.data_ptr<int32_t>(), dth.data_ptr<int32_t>(),
                            htd.data_ptr<int32_t>(), freeSlots.data_ptr<int32_t>(),
@@ -238,7 +256,7 @@ ascend_kernel::EchoLruTiling InitCheck(const at::Tensor& initMask, const at::Ten
     TORCH_CHECK(value.device() == htd.device(), "echo_lru_init: tensors must share a device");
   };
   tensor(initMask, at::kByte, {rows}, "init_mask");
-  tensor(htd, at::kInt, {rows, maxToken}, "htd");
+  tensor(htd, htd.scalar_type() == at::kShort ? at::kShort : at::kInt, {rows, maxToken}, "htd");
   tensor(dth, at::kInt, {rows, capacity + 1}, "dth");
 
   tensor(lru, at::kInt, {rows, capacity + ascend_kernel::ECHO_LRU_ROW_PAD}, "lru");
@@ -259,7 +277,7 @@ ascend_kernel::EchoLruTiling InitCheck(const at::Tensor& initMask, const at::Ten
   tiling.numTokens = rows;
   tiling.topkBufferB = capacity;
   tiling.freeStackSize = freeStack;
-  tiling.maxModelLenP1 = maxToken;
+  tiling.maxModelLenP1 = htd.scalar_type() == at::kShort ? 0 : maxToken;
   tiling.specPositions = 1u;
 
   tiling.specEnabled = 0;
@@ -273,7 +291,8 @@ void EchoInitMeta(const at::Tensor& initMask, const at::Tensor& htd, const at::T
   InitCheck(initMask, htd, dth, lru, freeSlots, avail, fifo, fresh, blocks, false);
 }
 
-// NPU implementation of the init call.
+// NPU implementation of the init call. With an int16 htd the table is not
+// cleared: stale hints are harmless because every lookup is checked against dth.
 void EchoInitNpu(const at::Tensor& initMask, const at::Tensor& htd, const at::Tensor& dth, const at::Tensor& lru, const at::Tensor& freeSlots, const at::Tensor& avail, const at::Tensor& fifo, const at::Tensor& fresh, int64_t blocks) {
   const c10::OptionalDeviceGuard guard(htd.device());
   const auto tiling = InitCheck(initMask, htd, dth, lru, freeSlots, avail, fifo, fresh, blocks, true);
@@ -282,7 +301,7 @@ void EchoInitNpu(const at::Tensor& initMask, const at::Tensor& htd, const at::Te
   auto stream = c10_npu::getCurrentNPUStream().stream(false);
   auto launch = [=]() -> int {
 
-    launch_echo_lru_init(htd.data_ptr<int32_t>(), dth.data_ptr<int32_t>(),
+    launch_echo_lru_init(htd.data_ptr(), dth.data_ptr<int32_t>(),
                          lru.data_ptr<int32_t>(), freeSlots.data_ptr<int32_t>(),
                          avail.data_ptr<int32_t>(), fifo.data_ptr<int32_t>(),
                          fresh.data_ptr<uint8_t>(), initMask.data_ptr<uint8_t>(),

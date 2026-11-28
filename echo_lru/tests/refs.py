@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -122,7 +123,7 @@ def key_template_views(raw, device):
     return key_dev, scales_dev
 
 
-FIXTURE_CACHE = Path("/dev/shm/union_kv_fixtures")
+FIXTURE_CACHE = Path(os.environ.get("KV_FIXTURE_CACHE", "/dev/shm/union_kv_fixtures"))
 
 
 def _cache_load(name: str):
@@ -135,7 +136,7 @@ def _cache_load(name: str):
 def _cache_save(name: str, obj):
     FIXTURE_CACHE.mkdir(parents=True, exist_ok=True)
     path = FIXTURE_CACHE / name
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
     torch.save(obj, tmp)
     tmp.replace(path)
 
@@ -441,6 +442,9 @@ def pick_blocks(requests: int, cores: int) -> int:
     return (requests + per_core - 1) // per_core
 
 
+FULL_CACHE_FRACTIONS = {"full_cache_90pct": 0.90, "full_cache_100pct": 1.0}
+
+
 def _choose_resident_tokens(union: np.ndarray, fraction: float, capacity: int,
                             full_cache: bool, domain_lo: int, domain_hi: int,
                             rng: np.random.Generator) -> np.ndarray:
@@ -491,7 +495,7 @@ def build_echo_case(topk_logical: np.ndarray, meta, positions: int,
             u = np.unique(plan_tokens[r * positions:(r + 1) * positions])
             union_sizes.append(int(u.size))
             resident[r] = _choose_resident_tokens(
-                u, 0.90, capacity, True, 1, max_token, rng)
+                u, FULL_CACHE_FRACTIONS[scenario], capacity, True, 1, max_token, rng)
     reset_mask = (np.ones(requests, np.uint8) if cold
                   else np.zeros(requests, np.uint8))
     case = {
@@ -524,6 +528,23 @@ def build_echo_case(topk_logical: np.ndarray, meta, positions: int,
         "resident_per_request": int(np.count_nonzero(resident[0] >= 0)),
     }
     return case, initial, stats
+
+
+def compact_echo_initial(initial):
+    """Encode a dense coherent HTD once when creating the persistent state."""
+    return {**initial, "htd": initial["htd"].astype(np.int16)}
+
+
+def logical_htd(hints, dth):
+    """Materialize the token-to-slot view of int16 hints for CPU validation."""
+    logical = np.full(hints.shape, I32_MAX, np.int32)
+    logical[:, 0] = 0
+    for row, hint in enumerate(hints):
+        tokens = np.flatnonzero((hint > 0) & (hint < dth.shape[1]))
+        slots = hint[tokens]
+        valid = dth[row, slots] == tokens
+        logical[row, tokens[valid]] = slots[valid]
+    return logical
 
 
 def allocate_echo_state(torch_mod, initial, case, device, blocks):
@@ -583,6 +604,8 @@ def check_echo_golden(plan_op, pos, spl, reset, state, outputs, workspace,
     bad = []
     for key in PLAN_COMPARE.ECHO_STATE:
         got = state[key].cpu().numpy()
+        if key == "htd" and got.dtype == np.int16:
+            got = logical_htd(got, state["dth"].cpu().numpy())
         if not np.array_equal(got, expected[key]):
             bad.append(f"state/{key}")
     for key in PLAN_COMPARE.ECHO_OUTPUT:
@@ -613,7 +636,7 @@ def build_newop_case(topk_logical: np.ndarray, meta, positions: int,
             u = np.unique(topk_logical[r * positions:(r + 1) * positions])
             union_sizes.append(int(u.size))
             resident[r] = _choose_resident_tokens(
-                u, 0.90, capacity, True, 0, max_token, rng)
+                u, FULL_CACHE_FRACTIONS[scenario], capacity, True, 0, max_token, rng)
 
     req_ids = np.asarray(meta["req_ids"].detach().cpu(), np.int64).reshape(-1)
     token_to_req = np.repeat(np.arange(requests, dtype=np.int32), positions)

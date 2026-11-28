@@ -2,7 +2,7 @@
 
 `plan_unordered` 是回退保证版本，用于上游 indexer **不能保证 TopK 升序**的场景。它与 [`plan`](../plan/INTEGRATION.md) 的接口（算子签名、七个状态张量、输入输出、工作区、`blocks` 与 `echo_lru_init` 的用法）完全相同，下面只写差异。
 
-输入可以来自任何 indexer。本仓库实测时用的是 torch_npu 自带的原版 QLI V1（`npu_quant_lightning_indexer`），不需要额外的包。
+输入可以来自任何 indexer，不依赖特定的上游包。
 
 ## 与 plan 的差异
 
