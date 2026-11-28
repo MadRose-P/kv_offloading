@@ -4,15 +4,23 @@
 // One owner per request consumes that snapshot and commits the persistent tables.
 namespace ascend_kernel {
 constexpr uint32_t prepareTileBytes = 32768;
+// Sorted QLI rows may end in -1 padding. This key follows every valid token
+// even at the tiled limit and is exactly representable by the float merge.
+constexpr int32_t qliPaddingKey = 1 << 24;
 
+template<bool FromQli>
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void PackShard(
     GM_ADDR htd, __gm__ int32_t* dth, __gm__ int32_t* query, __ubuf__ int32_t* records,
     uint32_t begin, uint32_t length, uint32_t cols, uint32_t capacity, bool compact, bool empty) {
     for (uint32_t i = threadIdx.x; i < length; i += 256) {
         int32_t token = query[begin + i];
-        token = token < 0 ? 0 : (token >= static_cast<int32_t>(cols) ? static_cast<int32_t>(cols - 1) : token);
+        if constexpr (FromQli) {
+            token = static_cast<uint32_t>(token) < cols - 1 ? token + 1 : qliPaddingKey;
+        } else {
+            token = token < 0 ? 0 : (token >= static_cast<int32_t>(cols) ? static_cast<int32_t>(cols - 1) : token);
+        }
         int32_t slot = ECHO_WS_I32_MAX;
-        if (!empty) {
+        if (!empty && (!FromQli || token != qliPaddingKey)) {
             if (compact) {
                 int32_t hint = reinterpret_cast<__gm__ int16_t*>(htd)[token];
                 if (hint > 0 && static_cast<uint32_t>(hint) <= capacity && dth[hint] == token) slot = hint;
@@ -29,7 +37,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void PackShard(
 __simt_vf__ __aicore__ LAUNCH_BOUND(ECHO_WS_VF_THREADS) inline void CommitDecodeRow(
     GM_ADDR htdBase, __gm__ int32_t* dth, __gm__ int32_t* lru, __gm__ int32_t* freeSlots,
     __gm__ int32_t* avail, __gm__ int32_t* fifo, __gm__ uint8_t* fresh, __gm__ int32_t* missCount,
-    __ubuf__ int32_t* records, uint32_t n, uint32_t capacity, uint32_t topk, uint32_t cols, bool reset, bool compact) {
+    __ubuf__ int32_t* records, uint32_t n, uint32_t capacity, uint32_t topk, uint32_t cols, bool reset, bool compact, int32_t paddingKey) {
     auto* htd = reinterpret_cast<__gm__ int32_t*>(htdBase);
     const uint32_t t = threadIdx.x;
     const uint32_t threads = ECHO_WS_VF_THREADS;
@@ -61,7 +69,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ECHO_WS_VF_THREADS) inline void CommitDecode
         int32_t tok = static_cast<int32_t>(-keys[2 * i]);
         int32_t slot = (records[2 * i + 1] >> 16) - 1;
         bool head = i == 0 || keys[2 * i] != keys[2 * i - 2];
-        if (tok != 0) {
+        if (tok != paddingKey) {
             if (slot < 0) local += (1u << 16) + head;
             else if (head) hit[slot] = 1;
         }
@@ -137,7 +145,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ECHO_WS_VF_THREADS) inline void CommitDecode
         int32_t tok = static_cast<int32_t>(-keys[2 * i]);
         uint32_t payload = records[2 * i + 1];
         uint32_t flat = payload & 65535u;
-        int32_t slot = tok == 0 ? 0 : static_cast<int32_t>(payload >> 16) - 1;
+        int32_t slot = tok == paddingKey ? 0 : static_cast<int32_t>(payload >> 16) - 1;
         bool head = slot < 0 && (i == 0 || keys[2 * i] != keys[2 * i - 2]);
         uint32_t mask = asc_ballot(head);
         uint32_t rank = nextRank + __popc(mask & throughLane) - 1;
@@ -178,7 +186,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ECHO_WS_VF_THREADS) inline void CommitDecode
 extern "C" __global__ __aicore__ void echo_lru_commit(
     GM_ADDR htd, GM_ADDR dth, GM_ADDR lru, GM_ADDR freeSlots, GM_ADDR avail, GM_ADDR fifo,
     GM_ADDR packed, GM_ADDR reset, GM_ADDR fresh, GM_ADDR current, GM_ADDR count,
-    GM_ADDR tokens, GM_ADDR slots, uint32_t p, uint32_t k, uint32_t b, uint32_t cols, uint32_t words, bool compact) {
+    GM_ADDR tokens, GM_ADDR slots, uint32_t p, uint32_t k, uint32_t b, uint32_t cols, uint32_t words, bool compact, int32_t paddingKey) {
     using namespace ascend_kernel;
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     AscendC::InitSocState();
@@ -217,7 +225,7 @@ extern "C" __global__ __aicore__ void echo_lru_commit(
         reinterpret_cast<__gm__ int32_t*>(avail) + row, reinterpret_cast<__gm__ int32_t*>(fifo) + row,
         reinterpret_cast<__gm__ uint8_t*>(fresh) + row, reinterpret_cast<__gm__ int32_t*>(count) + row,
         ub, n, b, k, cols,
-        resetRow, compact);
+        resetRow, compact, paddingKey);
     auto event = pipe.FetchEventID(AscendC::HardEvent::V_MTE3);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(event);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(event);
@@ -232,7 +240,7 @@ extern "C" __global__ __aicore__ void echo_lru_commit(
 
 extern "C" __global__ __aicore__ void echo_lru_prepare(
     GM_ADDR htd, GM_ADDR dth, GM_ADDR pos, GM_ADDR workspace, GM_ADDR avail, GM_ADDR reset,
-    uint32_t flat, uint32_t capacity, uint32_t cols, uint32_t shards, bool compact) {
+    uint32_t flat, uint32_t capacity, uint32_t cols, uint32_t shards, bool compact, bool fromQli) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     AscendC::InitSocState();
     using namespace ascend_kernel;
@@ -256,7 +264,11 @@ extern "C" __global__ __aicore__ void echo_lru_prepare(
     constexpr uint32_t recordsPerTile = prepareTileBytes / (2 * sizeof(int32_t));
     for (uint32_t i = first; i < last; i += recordsPerTile) {
         uint32_t length = last - i < recordsPerTile ? last - i : recordsPerTile;
-        asc_vf_call<PackShard>(dim3(256), htdRow, reverse, query, ub, i, length, cols, capacity, compact, empty);
+        if (fromQli) {
+            asc_vf_call<PackShard<true>>(dim3(256), htdRow, reverse, query, ub, i, length, cols, capacity, compact, empty);
+        } else {
+            asc_vf_call<PackShard<false>>(dim3(256), htdRow, reverse, query, ub, i, length, cols, capacity, compact, empty);
+        }
         auto written = pipe.FetchEventID(AscendC::HardEvent::V_MTE3);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(written);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(written);

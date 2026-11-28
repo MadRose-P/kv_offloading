@@ -1050,7 +1050,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ECHO_V2_VF_THREADS) inline void EchoV2VfFram
                 if (n0 < 0) n0 = 0;
                 if (n0 > (int32_t)nmU) n0 = (int32_t)nmU;
                 nm0 = (uint32_t)n0;
-                run1Off = flatDim >> 1;
+                run1Off = 4u * topkDim;
             }
             admissions = 0u;
 #ifndef ECHO_V2_ABLATE_MERGE

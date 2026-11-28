@@ -1,6 +1,7 @@
 // echo_lru_plugin.cpp - torch operator of the Echo LRU plan.
 //
-// Registers sparse_kv_plan_op.echo_lru, echo_lru_init and echo_lru_core_count.
+// Registers sparse_kv_plan_op.echo_lru, echo_lru_qli, echo_lru_init and
+// echo_lru_core_count.
 // The host side validates the tensors, derives the tiling struct, uploads it once
 // per shape (cached per device) and launches the kernels on the current NPU
 // stream.
@@ -102,7 +103,7 @@ ascend_kernel::EchoLruTiling Check(const at::Tensor& pos, const at::Tensor& spl,
   TORCH_CHECK(dth.dim() == 2 && dth.size(0) == requests, "echo_lru: invalid dth shape");
   const int64_t capacity = dth.size(1) - 1;
   const bool tileShape = DecodeTileShape(requests, positions, topk, capacity, maxToken, specEnabled);
-  TORCH_CHECK(positions == 1 || positions == 2 || positions == 4 || (positions == 3 && tileShape) || positions == 8,
+  TORCH_CHECK(positions == 1 || positions == 2 || positions == 4 || (positions == 3 && tileShape) || (positions >= 5 && positions <= 8),
               "echo_lru: unsupported position count for this shape: ", positions);
   TORCH_CHECK(htd.scalar_type() != at::kShort || tileShape,
               "echo_lru: int16 HTD requires ordered tiled decode, topk=2048 and capacity=2048..8192");
@@ -111,10 +112,10 @@ ascend_kernel::EchoLruTiling Check(const at::Tensor& pos, const at::Tensor& spl,
 
   if (positions > 4) {
     TORCH_CHECK(positions * topk <= capacity,
-                "echo_lru: P=8 requires capacity >= P*topk (flatDim victim window); got ",
+                "echo_lru: P=5..8 requires capacity >= P*topk (flatDim victim window); got ",
                 positions * topk, " > ", capacity);
     TORCH_CHECK(capacity + std::min<int64_t>(topk, capacity) >= positions * topk,
-                "echo_lru: P=8 requires capacity+topk >= P*topk; got capacity=",
+                "echo_lru: P=5..8 requires capacity+topk >= P*topk; got capacity=",
                 capacity, " topk=", topk);
   }
   const int64_t limit = std::numeric_limits<int32_t>::max();
@@ -182,13 +183,21 @@ ascend_kernel::EchoLruTiling Check(const at::Tensor& pos, const at::Tensor& spl,
   return tiling;
 }
 
-// Meta implementation (shape checks only).
+// Meta implementation (shape checks only). FromQli selects the echo_lru_qli entry,
+// whose pos holds raw zero-based QLI indices.
+template<bool FromQli>
 void EchoMeta(const at::Tensor& pos, const at::Tensor& spl, const at::Tensor& resetMask, const at::Tensor& htd, const at::Tensor& dth, const at::Tensor& lru, const at::Tensor& freeSlots, const at::Tensor& avail, const at::Tensor& fifo, const at::Tensor& fresh, const at::Tensor& curSlots, const at::Tensor& missCount, const at::Tensor& missTokens, const at::Tensor& missSlots, const at::Tensor& workspace, int64_t blocks, bool specEnabled) {
-  Check(pos, spl, resetMask, htd, dth, lru, freeSlots, avail, fifo, fresh, curSlots, missCount, missTokens, missSlots, workspace, blocks, specEnabled, false);
+  const auto tiling = Check(pos, spl, resetMask, htd, dth, lru, freeSlots, avail, fifo, fresh, curSlots, missCount, missTokens, missSlots, workspace, blocks, specEnabled, false);
+  TORCH_CHECK(!FromQli || DecodeTileShape(tiling.numRequests, tiling.specPositions, tiling.topkDim,
+                                          tiling.topkBufferB, tiling.maxModelLenP1, specEnabled),
+              "echo_lru_qli requires ordered tiled decode");
 }
 
-// NPU implementation. On the tiled decode path it launches the prepare and
-// commit kernels; otherwise kernel 1 and kernel 2.
+// NPU implementation. With FromQli = false, pos is shifted by one (token 0 is the
+// reserved padding). With FromQli = true, pos holds the raw ordered QLI indices
+// with -1 padding, which the prepare kernel shifts itself; this entry requires the
+// tiled decode path.
+template<bool FromQli>
 void EchoNpu(const at::Tensor& pos, const at::Tensor& spl, const at::Tensor& resetMask, const at::Tensor& htd, const at::Tensor& dth, const at::Tensor& lru, const at::Tensor& freeSlots, const at::Tensor& avail, const at::Tensor& fifo, const at::Tensor& fresh, const at::Tensor& curSlots, const at::Tensor& missCount, const at::Tensor& missTokens, const at::Tensor& missSlots, const at::Tensor& workspace, int64_t blocks, bool specEnabled) {
   const c10::OptionalDeviceGuard guard(pos.device());
   const auto tiling = Check(pos, spl, resetMask, htd, dth, lru, freeSlots, avail, fifo, fresh, curSlots, missCount, missTokens, missSlots, workspace, blocks, specEnabled, true);
@@ -198,6 +207,7 @@ void EchoNpu(const at::Tensor& pos, const at::Tensor& spl, const at::Tensor& res
   const bool tiled = DecodeTileShape(tiling.numRequests, tiling.specPositions, tiling.topkDim,
                                      tiling.topkBufferB, tiling.maxModelLenP1, specEnabled);
   const uint32_t shards = tiled ? std::max<int64_t>(1, vectorCores / tiling.numRequests) : 0;
+  TORCH_CHECK(!FromQli || tiled, "echo_lru_qli requires ordered tiled decode");
   at::Tensor tilingDev;
   if (!tiled) tilingDev = CachedTilingDev(pos, tiling);
   auto stream = c10_npu::getCurrentNPUStream().stream(false);
@@ -212,7 +222,7 @@ void EchoNpu(const at::Tensor& pos, const at::Tensor& spl, const at::Tensor& res
                     missTokens.data_ptr<int32_t>(), missSlots.data_ptr<int32_t>(),
                     workspace.data_ptr(), tiled ? nullptr : tilingDev.data_ptr(),
                     tiling.topkBufferB, tiling.topkDim, tiling.specPositions,
-                    tiling.maxModelLenP1, compact, shards, tiling.numRequests, blocks, reinterpret_cast<void*>(stream));
+                    tiling.maxModelLenP1, compact, shards, tiling.numRequests, blocks, FromQli, reinterpret_cast<void*>(stream));
     if (shards != 0) return 0;
 
     launch_echo_v2_kernel2(lru.data_ptr<int32_t>(), dth.data_ptr<int32_t>(),
@@ -314,14 +324,22 @@ void EchoInitNpu(const at::Tensor& initMask, const at::Tensor& htd, const at::Te
 
 TORCH_LIBRARY_FRAGMENT(sparse_kv_plan_op, m) {
   m.def("echo_lru_core_count() -> int", EchoCoreCount);
-  m.def("echo_lru(Tensor pos, Tensor spl, Tensor reset_mask, Tensor(a!) htd, "
+  const std::string arguments = "(Tensor pos, Tensor spl, Tensor reset_mask, Tensor(a!) htd, "
         "Tensor(b!) dth, Tensor(c!) lru, Tensor(d!) free_slots, Tensor(e!) avail, "
         "Tensor(f!) fifo, Tensor(g!) fresh, Tensor(h!) current_slots, "
         "Tensor(i!) miss_count, Tensor(j!) miss_tokens, Tensor(k!) miss_slots, "
-        "Tensor(l!) workspace, int blocks, bool spec_enabled) -> ()");
+        "Tensor(l!) workspace, int blocks, bool spec_enabled) -> ()";
+  m.def(("echo_lru" + arguments).c_str());
+  m.def(("echo_lru_qli" + arguments).c_str());
 }
-TORCH_LIBRARY_IMPL(sparse_kv_plan_op, Meta, m) { m.impl("echo_lru", EchoMeta); }
-TORCH_LIBRARY_IMPL(sparse_kv_plan_op, PrivateUse1, m) { m.impl("echo_lru", EchoNpu); }
+TORCH_LIBRARY_IMPL(sparse_kv_plan_op, Meta, m) {
+  m.impl("echo_lru", EchoMeta<false>);
+  m.impl("echo_lru_qli", EchoMeta<true>);
+}
+TORCH_LIBRARY_IMPL(sparse_kv_plan_op, PrivateUse1, m) {
+  m.impl("echo_lru", EchoNpu<false>);
+  m.impl("echo_lru_qli", EchoNpu<true>);
+}
 
 TORCH_LIBRARY_FRAGMENT(sparse_kv_plan_op, m) {
   m.def("echo_lru_init(Tensor init_mask, Tensor(a!) htd, Tensor(b!) dth, "

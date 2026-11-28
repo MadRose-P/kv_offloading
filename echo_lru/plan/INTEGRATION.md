@@ -9,9 +9,10 @@
 记请求数为 `B`，位置数 `P = MTP + 1`，每位置 TopK 数为 `K`，`htd` 的行宽为 `L`（池内可容纳的逻辑序列长度），每请求每层的槽位容量为 `C`。实测取 `K = 2048`、`C = P × 2048`。
 
 - `pos` 的形状是 `[B × P, K]`，第 `r × P + p` 行是请求 `r` 在位置 `p` 的 TopK。**每行的有效前缀必须按 token 编号升序且互不相同。**
-- token 编号从 1 开始：`pos = 上游索引 + 1`。编号 0 是保留值，`pos` 为 0 的项按 padding 处理，输出槽位 0。上游用 −1 填充尾部时，加一后自然变成 0。
+- `echo_lru` 的 token 编号从 1 开始：`pos = 上游索引 + 1`。编号 0 是保留值，`pos` 为 0 的项按 padding 处理，输出槽位 0。上游用 −1 填充尾部时，加一后自然变成 0。
+- `echo_lru_qli` 直接接受上游的原始索引，见“echo_lru_qli”一节。
 - 同一请求的不同位置允许出现相同的 token，它们共享同一个槽位。
-- 支持范围：`K ≤ 65535`，`1 ≤ C ≤ 16384`。`P` 的取值分两种情况：分片查找路径（见下文）支持 `P = 1、2、3、4`，其余路径支持 `P = 1、2、4、8`；`P = 8` 时要求 `C ≥ P × K`，`C > 8192` 时要求每个 block 只处理一个请求（见下文）。
+- 支持范围：`K ≤ 65535`，`1 ≤ C ≤ 16384`。`P` 的取值分两种情况：分片查找路径（见下文）支持 `P = 1、2、3、4`，其余路径支持 `P = 1–8`；`P > 4` 时要求 `C ≥ P × K` 且 `C + min(K, C) ≥ P × K`，`C > 8192` 时要求每个 block 只处理一个请求（见下文）。
 
 ## 每层分配的七个状态张量
 
@@ -93,6 +94,17 @@ launch 参数由张量形状推导。它的 device 拷贝按（设备，内容�
 - 框架如果直接读 `htd`，必须按上面的规则用 `dth` 校验；`dth` 始终是精确的槽位到 token 映射。
 - 新请求可以直接分配 `htd` 并设 `reset_mask = 1`，不需要预先清零；已经有一致的 int32 `htd` 时可以一次性转换。
 
+## echo_lru_qli
+
+```python
+torch.ops.sparse_kv_plan_op.echo_lru_qli(pos, spl, reset_mask, htd, dth, lru, free_slots, avail, fifo, fresh,
+                                         current_slots, miss_count, miss_tokens, miss_slots, workspace, blocks, spec_enabled)
+```
+
+参数与 `echo_lru` 完全相同，只有 `pos` 的含义不同：`pos` 就是保序 QLI V2（[`sparse/ops-transformer`，提交 `e1f34b63`](https://gitcode.com/sparse/ops-transformer/tree/e1f34b63d0c4d2c5b85a2abb6967bb4ca38c09d9/attention/quant_lightning_indexer_v2_ordered)）的输出，`view(B × P, K)` 之后直接传入。这里传上游输出的原始有序索引，零基，尾部用 −1 填充，不需要先做加一。prepare 在读到有效索引时加一，尾部 −1 被当作高于所有 token 的填充项，不查表、不准入，对应的 `current_slots` 为 0。
+
+这个入口只用于分片查找路径，其余形状会被拒绝。持久状态（`htd`、`dth`）和 `miss_tokens` 里仍然是加一后的编号，所以下游的约定不变：按零基编号取 KV 时，对有效的缺失项减一。
+
 ## 首次调用
 
 新请求可以直接用 `reset_mask = 1` 开始：清池在 decode 调用内完成，`htd` 整行都会被重写，这部分耗时随 `L` 增长。如果希望把这笔开销移出 decode，可以改用 `echo_lru_init`：
@@ -120,7 +132,7 @@ def workspace_elements(requests, tokens, topk, capacity, blocks):
     o += requests * 3 * ((capacity + 31) // 32) + requests * 8 + blocks * 2
     return (o + 1) // 2 * 2
 
-pos = ordered_topk_index.view(n, K) + 1          # 上游提供，行内升序；尾部 -1 变为 0
+pos = ordered_topk_index.view(n, K) + 1          # echo_lru：上游索引加一；或见下文的 echo_lru_qli
 spl = torch.full((B,), L, dtype=i32, device=dev)  # 不使用投机后缀作废
 reset_mask = torch.ones(B, dtype=u8, device=dev)
 htd, dth, lru = alloc((B, L), torch.int16), alloc((B, C + 1)), alloc((B, C + 8))   # int16 htd
@@ -137,6 +149,6 @@ torch.ops.sparse_kv_plan_op.echo_lru(
 reset_mask.zero_()   # 同一条流，后续调用沿用各请求行的状态
 ```
 
-把 `alloc((B, L), torch.int16)` 改成 `alloc((B, L))` 即回到 int32 的 `htd`。状态可以捕获进 NPU 图：形状和地址不变时原地更新 `pos`、`reset_mask` 和各状态张量，反复回放同一张图；每个形状先在图外调用一次再捕获。
+把 `alloc((B, L), torch.int16)` 改成 `alloc((B, L))` 即回到 int32 的 `htd`。用 `echo_lru_qli` 时把 `pos` 一行换成 `pos = ordered_topk_index.view(n, K)`，调用处把 `echo_lru` 换成 `echo_lru_qli`。状态可以捕获进 NPU 图：形状和地址不变时原地更新 `pos`、`reset_mask` 和各状态张量，反复回放同一张图；每个形状先在图外调用一次再捕获。
 
 首次调用也会更新状态。并发调用同一层的不同请求时，应使用独立的工作区和输出。KV 搬运与后续 attention 通过流顺序或事件保证依赖。

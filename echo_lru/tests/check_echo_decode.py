@@ -9,7 +9,7 @@ import config
 import refs
 
 
-def run_shape(op, batch, width, k, capacity, cols, device, compact):
+def run_shape(op, batch, width, k, capacity, cols, device, compact, from_qli=False):
     rng = np.random.default_rng(83 + width)
     # Queries within one position are ordered and distinct. Positions share
     # tokens, including padding token 0. Later steps exercise HTD invalidation.
@@ -18,7 +18,11 @@ def run_shape(op, batch, width, k, capacity, cols, device, compact):
         for _ in range(batch * width):
             common = (np.arange(k // 2) * 4 + step * 7) % (cols // 2)
             private = rng.choice(np.arange(cols // 2, cols), k - len(common), replace=False)
-            rows.append(np.sort(np.concatenate((common, private))).astype(np.int32))
+            row = np.sort(np.concatenate((common, private))).astype(np.int32)
+            if from_qli and row[0] == 0:
+                # The oracle reserves 0. QLI represents this padding as a trailing -1.
+                row = np.roll(row, -1)
+            rows.append(row)
         return np.stack(rows)
 
     q = queries(0)
@@ -30,7 +34,7 @@ def run_shape(op, batch, width, k, capacity, cols, device, compact):
         arr.fill(17)  # Arbitrary dirty memory must be legal on the first reset.
     blocks = refs.pick_blocks(batch, int(torch.ops.sparse_kv_plan_op.echo_lru_core_count()))
     state, outputs, ws, spl, reset = refs.allocate_echo_state(torch, initial, case, device, blocks)
-    pos = torch.from_numpy(q).to(device)
+    pos = torch.from_numpy(q - 1 if from_qli else q).to(device)
 
     def call():
         refs.echo_plan_call(op, pos, spl, reset, state, outputs, ws, blocks)
@@ -43,13 +47,18 @@ def run_shape(op, batch, width, k, capacity, cols, device, compact):
     refs.restore_echo_state(state, initial, device)
     expected = {**initial, "htd": initial["htd"].astype(np.int32)}
     for step in range(7):
-        if step in (1, 3, 4, 6):
+        if width > 4 and step == 1:
+            # The first chunk stays resident. Disjoint tail tokens exercise
+            # the second miss run while the first run has no misses.
+            q = q.copy()
+            q.reshape(batch, width, k)[:, 4:] = np.arange(1, k + 1)
+        elif step in (1, 3, 4, 6):
             q = queries(step)
         mask = np.ones(batch, np.uint8) if step == 0 else (
             ((np.arange(batch) + step) % 3 == 0) & (step in (3, 6))).astype(np.uint8)
         case.update(topk_indices=q, reset_mask=mask)
         expected = refs.PLAN_COMPARE.reference_echo(case, expected)
-        pos.copy_(torch.from_numpy(q))
+        pos.copy_(torch.from_numpy(q - 1 if from_qli else q))
         reset.copy_(torch.from_numpy(mask))
         graph.replay()
         torch.npu.synchronize()
@@ -86,17 +95,23 @@ if __name__ == "__main__":
     parser.add_argument("method", choices=("plan", "plan_deferred"))
     parser.add_argument("--device", type=int, default=3)
     parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--qli-input", action="store_true", help="exercise the plan raw QLI entry")
     parser.add_argument("--both-layouts", action="store_true")
     args = parser.parse_args()
+    if args.qli_input and args.method != "plan":
+        parser.error("--qli-input requires plan")
     torch.npu.set_device(args.device)
     torch.ops.load_library(config.METHODS[args.method]["so"])
-    op = torch.ops.sparse_kv_plan_op.echo_lru
+    ops = torch.ops.sparse_kv_plan_op
+    op = ops.echo_lru_qli if args.qli_input else ops.echo_lru
     shapes = [(1, 1, 2048, 2048, 12677), (3, 2, 2048, 4096, 20003),
               (31, 4, 2048, 8192, 32769), (7, 4, 2048, 2048, 19001),
               (2, 2, 512, 1024, 8193)]
     shapes.append((13, 3, 2048, 8192, 32791))
+    if args.method == "plan" and not args.qli_input:
+        shapes.extend((2, p, 2048, 16384, 102401) for p in range(5, 9))
     for compact in ((False, True) if args.both_layouts else (args.compact,)):
         for shape in shapes:
-            if compact and shape[2] != 2048:
+            if (compact or args.qli_input) and (shape[2] != 2048 or shape[1] > 4):
                 continue
-            run_shape(op, *shape, f"npu:{args.device}", compact)
+            run_shape(op, *shape, f"npu:{args.device}", compact, args.qli_input)

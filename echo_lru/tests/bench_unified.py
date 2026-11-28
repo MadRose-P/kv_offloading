@@ -79,11 +79,11 @@ def shape_key(batch, mtp, seq):
 # ---------------------------------------------------------------------------
 def _classify(name: str):
     n = name.lower()
-    if "echo_lru_prepare" in n:
+    if "echo_lru_prepare" in n or "sparse_kv_lru_prepare" in n:
         return "echo_prepare"
     if "echo_lru_publish" in n:
         return "echo_publish"
-    if "echo_lru_commit" in n:
+    if "echo_lru_commit" in n or "sparse_kv_lru_commit" in n:
         return "echo_commit"
     if "echo_lru_init" in n:
         return "echo_init"
@@ -95,7 +95,7 @@ def _classify(name: str):
         return "echo_k0"
     if "echo_lru_kernel" in n:
         return "echo_k1"
-    if n == "sparse_kv_plan" or "ordered_bitmap_512" in n:
+    if n == "sparse_kv_plan" or n.startswith("sparsekvplan") or "ordered_bitmap_512" in n:
         return "newop"
     if "quantlightning" in n or "quant_lightning" in n:
         return "qli"
@@ -137,6 +137,10 @@ def profile_kernels(fn, restore, steps: int, tag: str):
                 by_name.setdefault(name, []).append(dur)
     shutil.rmtree(trace_dir, ignore_errors=True)
 
+    return summarize_kernel_times(by_name)
+
+
+def summarize_kernel_times(by_name):
     cats = {}
     for name, vals in by_name.items():
         cat = _classify(name)
@@ -157,6 +161,83 @@ def profile_kernels(fn, restore, steps: int, tag: str):
                         for k, v in by_name.items()}}
 
 
+def profile_group(cases, steps, method, seq):
+    """Profile complete chains on one stream. Check the exact launch order before slicing."""
+    import torch_npu
+    from decimal import Decimal
+
+    expected = {
+        "base": ["qli"], "ordered": ["qli"],
+        "plan_deferred": ["qli", "add", "echo_prepare", "echo_commit"],
+        "plan": ["qli", "add", "echo_prepare", "echo_commit"],
+        "newop": ["qli", "newop"], "newop_upstream": ["qli", "newop"], "newop_dual": ["qli", "newop"],
+        "newop_adaptive": ["qli", "newop"],
+    }[method]
+    path = PROFILE_ROOT / f"sweep_{method}_{seq}_{uuid.uuid4().hex[:8]}"
+    path.mkdir(parents=True)
+    # Warm each shape after earlier golden and Event checks, outside this capture.
+    for row, chain, restore, plan_only in cases:
+        if restore is not None:
+            restore()
+        chain()
+    torch.npu.synchronize()
+    with torch_npu.profiler.profile(
+        activities=[torch_npu.profiler.ProfilerActivity.NPU],
+        on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(path)),
+    ):
+        for row, chain, restore, plan_only in cases:
+            for _ in range(steps):
+                if restore is not None:
+                    restore()
+                chain()
+            if plan_only is not None:
+                for _ in range(steps):
+                    restore()
+                    plan_only()
+        torch.npu.synchronize()
+
+    records = []
+    for csv_path in path.rglob("kernel_details.csv"):
+        with csv_path.open(newline="") as f:
+            for kernel in csv.DictReader(f):
+                name = kernel["Name"]
+                category = _classify(name)
+                if category is not None:
+                    start = Decimal(kernel["Start Time(us)"].strip())
+                    records.append((start, category, name, float(kernel["Duration(us)"])))
+    records.sort()
+    cursor = 0
+    def read_window(pattern):
+        nonlocal cursor
+        window = records[cursor:cursor + steps * len(pattern)]
+        if [r[1] for r in window] != pattern * steps:
+            raise RuntimeError(f"Unexpected device launches starting at {cursor} in {path}")
+        cursor += len(window)
+        by_name = {}
+        spans = []
+        for first in range(0, len(window), len(pattern)):
+            start = window[first][0]
+            last = window[first + len(pattern) - 1]
+            spans.append(float(last[0] - start) + last[3])
+        for _, _, name, duration in window:
+            by_name.setdefault(name, []).append(duration)
+        return summarize_kernel_times(by_name), refs.stats_us(spans)
+
+    for row, _, _, plan_only in cases:
+        pattern = [k for k in expected if k != "add"] if row.get("fused_numbering") else expected
+        if method == "plan" and row["width"] > 4:
+            pattern = ["qli", "add", "echo_k1", "echo_k2"]
+        prof, row["device_span"] = read_window(pattern)
+        row.update(profile=prof, qli_device_us=qli_device_us(prof))
+        if plan_only is not None:
+            row.update(plan_device_us=plan_device_us(prof), add_device_us=add_device_us(prof))
+            plan_prof, row["standalone_plan_span"] = read_window([k for k in pattern if k in PROFILE_KINDS])
+            row["standalone_plan_profile"] = plan_prof
+    if cursor != len(records):
+        raise RuntimeError(f"Unexpected extra device launches after {cursor} in {path}")
+    shutil.rmtree(path)
+
+
 def plan_device_us(prof: dict):
     cats = prof.get("by_category", {})
     return sum(cats[k]["p50_us"] for k in PROFILE_KINDS if k in cats)
@@ -173,7 +254,7 @@ def add_device_us(prof: dict):
 # ---------------------------------------------------------------------------
 # Worker
 # ---------------------------------------------------------------------------
-def prepare_qli_v2(kind, inputs, batch, width, seq):
+def prepare_qli_v2(kind, inputs, batch, width, seq, *, metadata=None, metadata_only=False):
     """Prepare one shape on the worker stream, outside the timing window."""
     from importlib import import_module
 
@@ -192,9 +273,12 @@ def prepare_qli_v2(kind, inputs, batch, width, seq):
                    seqused_k=inputs["actual_seq_lengths_key"])
     layout = dict(layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=1,
                   max_seqlen_q=width)
-    metadata = getattr(api, name + "_metadata")(
-        q.size(1), k.size(2), q.size(2), refs.TOPK, 1, batch_size=batch,
-        max_seqlen_k=seq, **lengths, **layout)
+    if metadata is None:
+        metadata = getattr(api, name + "_metadata")(
+            q.size(1), k.size(2), q.size(2), refs.TOPK, 1, batch_size=batch,
+            max_seqlen_k=seq, **lengths, **layout)
+    if metadata_only:
+        return metadata
     weights = inputs["weights"].float()
 
     def invoke(return_value=0):
@@ -219,6 +303,26 @@ def topk_signature(indices, scores):
     return digest.hexdigest()
 
 
+def plan_qli_shape(batch, width, capacity, seq):
+    # Same ordered-decode bounds as DecodeTileShape in plan.
+    return (batch <= 32 and width <= 4 and refs.TOPK == 2048
+            and refs.TOPK <= capacity <= 8192 and seq + 1 <= (1 << 24))
+
+
+def load_adaptive_plan():
+    sys.path.insert(0, str(config.ADAPTIVE_ROOT / "python"))
+    from cann_ops_transformer_sparsekvplan.ops.attention.sparse_kv_plan import sparse_kv_plan
+
+    def invoke(*args):
+        # The unified plan adapter supplies 17 buffers and two positional attributes.
+        buffers, max_token, block_size = args[:-2], args[-2], args[-1]
+        slot_to_token = buffers[7]
+        sparse_kv_plan(*buffers, capacity=slot_to_token.size(1),
+                       max_token=max_token, block_size=block_size)
+
+    return invoke
+
+
 def run_worker(args):
     import torch_npu
     if not torch.npu.is_available():
@@ -231,7 +335,10 @@ def run_worker(args):
     mtps = [int(x) for x in args.mtps.split(",") if x.strip()]
     widths = dict(refs.WIDTH_OF_MTP)
     capacities = dict(refs.CAP_OF_MTP)
-    if args.kind != "plan" or args.method in ("plan", "plan_deferred"):
+    if args.kind != "plan" or args.method in ("plan", "newop_adaptive"):
+        capacities = config.ADAPTIVE_CAPACITY
+        widths = {mtp: mtp + 1 for mtp in capacities}
+    elif args.method == "plan_deferred":
         widths[2], capacities[2] = 3, 8192
     unsupported = sorted(set(mtps) - widths.keys())
     if unsupported:
@@ -244,11 +351,18 @@ def run_worker(args):
     template_batch = max(batches)
     plan_op = None
     method_cfg = None
+    qli_plan_op = None
     if args.kind == "plan":
         method_cfg = METHODS[args.method]
-        torch.ops.load_library(method_cfg["so"])
+        if method_cfg["abi"] != "aclnn":
+            torch.ops.load_library(method_cfg["so"])
         if method_cfg["abi"] == "echo":
-            plan_op = torch.ops.sparse_kv_plan_op.echo_lru
+            ops = torch.ops.sparse_kv_plan_op
+            plan_op = ops.echo_lru
+            if args.method == "plan":
+                qli_plan_op = getattr(ops, "echo_lru_qli", None)
+        elif method_cfg["abi"] == "aclnn":
+            plan_op = load_adaptive_plan()
         else:
             plan_op = torch.ops.sparse_kv_plan_op.ordered_bitmap_512
         cores = int(torch.ops.sparse_kv_plan_op.echo_lru_core_count()) \
@@ -269,20 +383,24 @@ def run_worker(args):
            "scenarios": scenarios, "artifact": None, "cases": []}
     if method_cfg is not None:
         out["artifact"] = artifact_info(method_cfg["so"])
-        if args.method in ("plan", "plan_deferred"):
+        if unsupported:
+            out["unsupported_mtps"] = unsupported
+        if args.method in ("plan_deferred", "plan"):
             out["htd_dtype"] = args.htd_dtype
 
     t_start = time.perf_counter()
-    for seq in seqs:
+    grouped_cases = []
+    for seq_index, seq in enumerate(seqs, 1):
         fixture = refs.make_fixture(data, seq, template_batch, args.device)
         print(f"[fixture:{data}] seq={seq} {fixture.key_mb:.0f} MB", flush=True)
         for batch in batches:
             for mtp in mtps:
                 width = widths[mtp]
-                if args.kind == "plan" and args.method == "newop" and seq > config.NEWOP_MAX_SEQ[mtp]:
+                if method_cfg and "max_seq" in method_cfg and seq > method_cfg["max_seq"][mtp]:
                     skey = shape_key(batch, mtp, seq)
                     out.setdefault("unsupported_shapes", []).append(skey)
-                    print(f"[unsupported] {skey}: newop MTP {mtp} limit {config.NEWOP_MAX_SEQ[mtp]}", flush=True)
+                    print(f"[unsupported] {skey}: {args.method} MTP {mtp} limit "
+                          f"{method_cfg['max_seq'][mtp]}", flush=True)
                     continue
                 # The first causal position must have a full, distinct TopK.
                 if seq - width + 1 < refs.TOPK:
@@ -290,11 +408,12 @@ def run_worker(args):
                           f"{seq - width + 1} tokens for TopK={refs.TOPK}", flush=True)
                     continue
                 capacity = capacities[mtp]
+                fused_numbering = qli_plan_op is not None and plan_qli_shape(batch, width, capacity, seq)
                 tokens = batch * width
                 qli_kwargs, _, meta, _ = fixture.inputs(batch, width)
                 compute = prepare_qli_v2(qli_kind, qli_kwargs, batch, width, seq)
 
-                def qli_fn():
+                def qli_fn(compute=compute):
                     return compute()[0]
 
                 skey = shape_key(batch, mtp, seq)
@@ -312,17 +431,22 @@ def run_worker(args):
                     samples = refs.event_samples(
                         lambda: qli_fn(), None,
                         args.warmup, args.samples)
-                    prof = profile_kernels(
-                        lambda: qli_fn(), None, args.profile_steps,
+                    prof = {} if args.profile_group_lengths else profile_kernels(
+                        qli_fn, None, args.profile_steps,
                         f"{data}_{skey}_{args.kind}")
-                    out["cases"].append({
+                    row = {
                         "shape": skey, "batch": batch, "mtp": mtp,
                         "width": width, "seq_len": seq, "capacity": capacity,
                         "rows": tokens, "topk_signature": signature,
                         "event": refs.stats_us(samples),
                         "profile": prof,
                         "qli_device_us": qli_device_us(prof),
-                    })
+                        "topk_sha256": hashlib.sha256(out_kind[:, 0].cpu().numpy().tobytes()).hexdigest(),
+                    }
+                    out["cases"].append(row)
+                    if args.profile_group_lengths:
+                        grouped_cases.append((row, qli_fn, None, None))
+                        continue
                     print(f"[{args.kind}] {skey} event_p50="
                           f"{refs.stats_us(samples)['p50_us']:.1f}us "
                           f"kernel_p50={qli_device_us(prof):.1f}us", flush=True)
@@ -351,8 +475,9 @@ def run_worker(args):
                     if method_cfg["abi"] == "echo":
                         case, initial, pstats = refs.build_echo_case(
                             arr, meta, width, capacity, seq + 1, scenario)
-                        if args.htd_dtype == "int16":
-                            if args.method not in ("plan", "plan_deferred"):
+                        compact = args.htd_dtype == "int16" and width <= 4
+                        if compact:
+                            if args.method not in ("plan_deferred", "plan"):
                                 raise ValueError("int16 HTD requires tiled Echo")
                             initial = refs.compact_echo_initial(initial)
                         input_hit = refs.hit_rate_of(
@@ -361,23 +486,31 @@ def run_worker(args):
                         state, outputs, workspace, spl, reset = \
                             refs.allocate_echo_state(torch, initial, case,
                                                      args.device, blocks)
-                        pos = out_up.view(tokens, refs.TOPK) + 1
+                        op = qli_plan_op if fused_numbering else plan_op
+                        pos = out_up.view(tokens, refs.TOPK)
+                        if not fused_numbering:
+                            pos = pos + 1
                         golden = refs.check_echo_golden(
-                            plan_op, pos, spl, reset, state, outputs, workspace,
+                            op, pos, spl, reset, state, outputs, workspace,
                             blocks, initial, case, args.device,
                             method_cfg["ref"])
 
-                        def plan_only():
-                            refs.echo_plan_call(plan_op, pos, spl, reset, state,
+                        def plan_only(pos=pos, spl=spl, reset=reset, state=state, outputs=outputs,
+                                      workspace=workspace, blocks=blocks, op=op):
+                            refs.echo_plan_call(op, pos, spl, reset, state,
                                                 outputs, workspace, blocks)
 
-                        def chain():
+                        def chain(qli_fn=qli_fn, tokens=tokens, spl=spl, reset=reset, state=state,
+                                  outputs=outputs, workspace=workspace, blocks=blocks,
+                                  op=op, fused_numbering=fused_numbering):
                             o = qli_fn()
-                            p = o.view(tokens, refs.TOPK) + 1
-                            refs.echo_plan_call(plan_op, p, spl, reset, state,
+                            p = o.view(tokens, refs.TOPK)
+                            if not fused_numbering:
+                                p = p + 1
+                            refs.echo_plan_call(op, p, spl, reset, state,
                                                 outputs, workspace, blocks)
 
-                        def restore():
+                        def restore(state=state, initial=initial):
                             refs.restore_echo_state(state, initial, args.device)
                     else:
                         np_state, pstats = refs.build_newop_case(
@@ -392,25 +525,28 @@ def run_worker(args):
                             plan_op, state, outputs, max_token_attr, block_size,
                             np_state)
 
-                        def plan_only():
+                        def plan_only(pos_view=pos_view, state=state, outputs=outputs, max_token_attr=max_token_attr,
+                                      block_size=block_size):
                             refs.newop_plan_call(plan_op, state, outputs,
                                                  max_token_attr, block_size,
                                                  topk=pos_view)
 
-                        def chain():
+                        def chain(qli_fn=qli_fn, state=state, outputs=outputs, tokens=tokens,
+                                  max_token_attr=max_token_attr, block_size=block_size):
                             o = qli_fn()
                             refs.newop_plan_call(plan_op, state, outputs,
                                                  max_token_attr, block_size,
                                                  topk=o.view(tokens, refs.TOPK))
 
-                        def restore():
+                        def restore(state=state, np_state=np_state):
                             refs.restore_newop_state(state, np_state, args.device)
 
                     plan_samples = refs.event_samples(
                         plan_only, restore, args.warmup, args.samples)
                     chain_samples = refs.event_samples(
                         chain, restore, args.warmup, args.samples)
-                    prof = profile_kernels(chain, restore, args.profile_steps, tag)
+                    prof = {} if args.profile_group_lengths else profile_kernels(
+                        chain, restore, args.profile_steps, tag)
                     pdev = plan_device_us(prof)
                     qdev = qli_device_us(prof)
                     adev = add_device_us(prof)
@@ -422,6 +558,9 @@ def run_worker(args):
                                                    "union_size_max": max(unions), "union_per_request": unions},
                         "topk_sha256": topk_sha256,
                         "input_hit_rate": input_hit,
+                        "fused_numbering": fused_numbering,
+                        **({"htd_dtype": "int16" if compact else "int32"}
+                           if method_cfg["abi"] == "echo" else {}),
                         "plan_event": refs.stats_us(plan_samples),
                         "chain_event": refs.stats_us(chain_samples),
                         "profile": prof,
@@ -431,12 +570,28 @@ def run_worker(args):
                         "build_s": round(time.perf_counter() - t0, 2),
                     }
                     out["cases"].append(row)
+                    if args.profile_group_lengths:
+                        if not golden["ok"]:
+                            raise AssertionError(f"{tag}: {golden}")
+                        grouped_cases.append((row, chain, restore, plan_only))
+                        print(f"[prepared] {tag} golden=PASS", flush=True)
+                        continue
                     print(f"[plan:{args.method}] {skey}/{scenario} "
                           f"golden={'PASS' if golden['ok'] else 'FAIL'} "
                           f"plan_k={pdev:.1f} chain_k={qdev + adev + pdev:.1f} "
                           f"plan_e={row['plan_event']['p50_us']:.1f} "
                           f"chain_e={row['chain_event']['p50_us']:.1f}", flush=True)
                     torch.npu.synchronize()
+        if grouped_cases and (seq_index % args.profile_group_lengths == 0 or seq_index == len(seqs)):
+            label = args.method if args.kind == "plan" else args.kind
+            profile_group(grouped_cases, args.profile_steps, label, seq)
+            grouped_cases.clear()
+            part = Path(args.part_out)
+            part.parent.mkdir(parents=True, exist_ok=True)
+            checkpoint = part.with_suffix(".tmp")
+            checkpoint.write_text(json.dumps(out))
+            checkpoint.replace(part)
+            print(f"[profiled] {label} seq={seq} samples={args.profile_steps}", flush=True)
         fixture.release()
         torch.npu.empty_cache()
 
@@ -450,10 +605,10 @@ def run_worker(args):
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
-def _run(cmd, env_script=None):
-    if env_script:
-        cmd = ["bash", "-c", 'source "$1" && shift && exec "$@"', "qli-worker",
-               str(env_script), *cmd]
+def _run(cmd, *env_scripts):
+    if env_scripts:
+        setup = 'source "$1" && shift && ' * len(env_scripts)
+        cmd = ["bash", "-c", setup + 'exec "$@"', "qli-worker", *map(str, env_scripts), *cmd]
     print("[run]", " ".join(cmd) if isinstance(cmd, list) else cmd, flush=True)
     subprocess.run(cmd, check=True)
 
@@ -465,8 +620,10 @@ def orchestrate(args):
     if missing:
         lines = ["missing candidate artifacts:"]
         for m, p in missing.items():
-            env = {"plan": "KV_PLAN_SO", "plan_deferred": "KV_PLAN_DEFERRED_SO",
-                   "plan_unordered": "KV_PLAN_UNORDERED_SO", "newop": "KV_NEWOP_SO"}[m]
+            env = {"newop_adaptive": "KV_NEWOP_ADAPTIVE_ROOT",
+                   "plan_deferred": "KV_PLAN_DEFERRED_SO", "plan": "KV_PLAN_SO",
+                   "plan_unordered": "KV_PLAN_UNORDERED_SO", "newop": "KV_NEWOP_SO",
+                   "newop_upstream": "KV_NEWOP_UPSTREAM_SO", "newop_dual": "KV_NEWOP_DUAL_SO"}[m]
             lines.append(f"  {m}: {p}   (override with {env}=...)")
         raise SystemExit("\n".join(lines))
     for script in (config.BASE_ENV, config.ORDER_ENV):
@@ -493,7 +650,7 @@ def orchestrate(args):
         _run(common + ["--kind", "base", "--part-out", str(base_part)], config.BASE_ENV)
         ordered_part = parts / f"{data}_ordered.json"
         _run(common + ["--kind", "ordered", "--part-out", str(ordered_part)],
-             env_script=config.ORDER_ENV)
+             config.ORDER_ENV)
 
         def signatures(part):
             cases = json.loads(part.read_text())["cases"]
@@ -505,10 +662,11 @@ def orchestrate(args):
         for method in requested:
             part = parts / f"{data}_plan_{method}.json"
             env_script = config.ORDER_ENV if METHODS[method]["qli"] == "ordered" else config.BASE_ENV
+            extra_env = [config.ADAPTIVE_VENDOR / "bin/set_env.bash"] if method == "newop_adaptive" else []
             _run(common + ["--kind", "plan", "--method", method,
-                           "--htd-dtype", args.htd_dtype if method in ("plan", "plan_deferred") else "int32",
+                           "--htd-dtype", args.htd_dtype if method in ("plan_deferred", "plan") else "int32",
                            "--part-out", str(part)],
-                 env_script=env_script)
+                 env_script, *extra_env)
 
     summarize(args)
 
@@ -583,77 +741,52 @@ def summarize(args):
 
 
 def render_md(result):
-    data = result["dataset"]
-    lines = [f"# Unified KV offload benchmark — `{data}` data", "",
-             "Method: offload chain (`T_base` / `T_ordered` / "
-             "`QLI -> plan`), device kernel P50 from torch_npu.profiler; "
-             "Event P50 with state restore outside the window.", "",
-             "Artifacts:"]
-    for m, a in result["artifacts"]["plans"].items():
-        if a and a.get("exists"):
-            lines.append(f"- `{m}`: `{a['path']}` sha256=`{a['sha256'][:16]}…`")
-    scenarios = result["scenarios"]
-    for scenario in scenarios:
-        lines += ["", f"## {scenario}", ""]
-        lines.append("| shape | method | hit% | golden | plan dev (μs) | chain dev (μs) | "
-                     "offload dev (μs) | plan event (μs) | chain event (μs) | "
-                     "offload event (μs) |")
-        lines.append("|---|---|---:|---|---:|---:|---:|---:|---:|---:|")
-        for r in result["results"]:
-            if r["scenario"] != scenario:
-                continue
-            g = "PASS" if r["golden"]["ok"] else "FAIL:" + ",".join(r["golden"]["mismatch"])
-            chain_d = r["qli_device_us"] + r["add_device_us"] + r["plan_device_us"]
-            lines.append(
-                f"| {r['shape']} | {r['method']} | {100.0 * r['input_hit_rate']:.1f} | {g} | "
-                f"{r['plan_device_us']:.1f} | {chain_d:.1f} | "
-                f"{r['offload_device_us']:.1f} | "
-                f"{r['plan_event']['p50_us']:.1f} | "
-                f"{r['chain_event']['p50_us']:.1f} | "
-                f"{r['offload_event_us']:.1f} |")
-        # Pivot: plan device / offload device per method.
-        methods = sorted({r["method"] for r in result["results"]})
-        shapes = sorted({r["shape"] for r in result["results"]})
-        by = {(r["shape"], r["method"]): r for r in result["results"]
-              if r["scenario"] == scenario}
-        lines += ["", "Pivot (`plan_dev / offload_dev`, μs):", "",
-                  "| shape | " + " | ".join(methods) + " |",
-                  "|---|" + "---:|" * len(methods)]
-        for skey in shapes:
-            cells = []
-            for m in methods:
-                r = by.get((skey, m))
-                cells.append("—" if r is None else
-                             f"{r['plan_device_us']:.1f} / {r['offload_device_us']:.1f}")
-            lines.append(f"| {skey} | " + " | ".join(cells) + " |")
+    from report_tables import chain_header, chain_row, mdrow
 
-    # Mean over batch x seq for each (scenario, mtp, method).
-    lines += ["", "## Averages (mean over batch×seq, plan dev μs)", "",
-              "| scenario | mtp | " + " | ".join(sorted({r["method"] for r in result["results"]})) + " |",
-              "|---|---|" + "---:|" * len({r["method"] for r in result["results"]})]
-    methods = sorted({r["method"] for r in result["results"]})
-    for scenario in scenarios:
-        for mtp in sorted({r["mtp"] for r in result["results"]}):
-            cells = []
-            for m in methods:
-                vals = [r["plan_device_us"] for r in result["results"]
-                        if r["scenario"] == scenario and r["mtp"] == mtp
-                        and r["method"] == m]
-                cells.append("—" if not vals else f"{sum(vals) / len(vals):.1f}")
-            lines.append(f"| {scenario} | {mtp} | " + " | ".join(cells) + " |")
-    lines += ["", "## Upstream (per shape)", "",
-              "| shape | base Event (μs) | ordered Event (μs) | base kernel (μs) | "
-              "ordered kernel (μs) |", "|---|---:|---:|---:|---:|"]
-    base_idx = _index(result["base"])
-    ord_idx = _index(result["ordered"])
-    for skey in sorted(base_idx):
-        b, o = base_idx[skey], ord_idx.get(skey)
-        lines.append(f"| {skey} | {b['event']['p50_us']:.1f} | "
-                     f"{(o['event']['p50_us'] if o else float('nan')):.1f} | "
-                     f"{b['qli_device_us']:.1f} | "
-                     f"{(o['qli_device_us'] if o else float('nan')):.1f} |")
-    lines.append("")
-    return "\n".join(lines)
+    base = _index(result["base"])
+    ordered = _index(result["ordered"])
+    present = {r["method"] for r in result["results"]}
+    methods = [m for m in METHODS if m in present]
+    v2 = any("QuantLightningIndexerV2" in r["profile"]["by_category"]["qli"]["names"]
+             for r in base.values() if "qli" in r["profile"]["by_category"])
+    original = "QLI V2 原版" if v2 else "QLI 原版（V1）"
+    ordered_name = "保序 V2" if v2 else "保序 QLI（V1）"
+    candidates = [(m, ordered_name + " + " + m) for m in methods if m != "plan_unordered"]
+    lines = [f"# {result['dataset']} 数据的联合测试", "",
+             f"基线为 {original}。时间单位为 µs。此批历史记录用链内 QLI、编号转换、plan 各设备 kernel 的 P50 之和表示链耗时，kernel 间等待不计入。原版单独采集。增量与增幅均以该行原版为基准，当前行最优比较通过正确性校验的保序完整链。",
+             "", "cold_reset 表示每次 decode 时重置缓存。full_cache_90pct 表示缓存已满，按查询并集预置约九成命中。"]
+    for scenario in result["scenarios"]:
+        lines += ["", f"## {scenario}", "",
+                  *chain_header(["batch", "seq_len", "MTP"], original, candidates)]
+        by = {(r["shape"], r["method"]): r for r in result["results"] if r["scenario"] == scenario}
+        for key, record in sorted(base.items(), key=lambda item: (item[1]["batch"], item[1]["seq_len"], item[1]["mtp"])):
+            times = {}
+            for name, _ in candidates:
+                r = by.get((key, name))
+                if r and r["golden"]["ok"] and r["qli_device_us"] > 0 and r["plan_device_us"] > 0:
+                    times[name] = r["qli_device_us"] + r["add_device_us"] + r["plan_device_us"]
+            lines.append(chain_row([record["batch"], record["seq_len"], record["mtp"]],
+                                   record["qli_device_us"] or None, times, candidates, missing="无有效样本"))
+    lines += ["", "## 分项与 Event 交叉检查", "",
+              "plan_unordered 消费原版 QLI 的输出。Event 包含调度时间。原版和保序列均为独立 indexer 的设备 kernel 时间。plan 设备列来自完整链内的 plan kernel。",
+              "", mdrow("状态", "尺寸", "候选", "实际命中率", "校验", original, ordered_name, "链内 plan 设备", "编号转换", "完整链设备合计", "plan Event", "原版 Event", "完整链 Event", "Event 较原版增量 µs", "Event 增幅 %"),
+              "|" + "---|" * 15]
+    for r in result["results"]:
+        key = r["shape"]
+        head = [r["scenario"],key,r["method"],f'{r["input_hit_rate"]:.1%}']
+        if not r["golden"]["ok"]:
+            lines.append(mdrow(*head, "失败 " + ", ".join(r["golden"]["mismatch"]), *(["—"] * 10)))
+            continue
+        event_base = base[key]["event"]["p50_us"]
+        event = r["chain_event"]["p50_us"]
+        o = ordered.get(key)
+        lines.append(mdrow(*head, "通过", f'{base[key]["qli_device_us"]:.1f}',
+                           f'{o["qli_device_us"]:.1f}' if o else "未测",
+                           f'{r["plan_device_us"]:.1f}', f'{r["add_device_us"]:.1f}',
+                           f'{r["qli_device_us"] + r["offload_device_us"]:.1f}',
+                           f'{r["plan_event"]["p50_us"]:.1f}', f"{event_base:.1f}",
+                           f"{event:.1f}", f"{event-event_base:+.1f}", f"{(event-event_base)/event_base:+.2%}"))
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -681,12 +814,21 @@ def build_parser():
     p.add_argument("--profile-steps", type=int, default=3)
     p.add_argument("--out-dir", default=str(HERE / "results" / "v2-standard"))
     p.add_argument("--part-out", default=None)
+    p.add_argument("--group-plan-profiles", dest="profile_group_lengths", action="store_const", const=1,
+                   default=0, help="profile the MTP widths of each length together")
+    p.add_argument("--group-profiles", dest="profile_group_lengths", type=int, nargs="?", const=3,
+                   help="number of consecutive sequence lengths per device profiler window (default 3 when enabled)")
     return p
 
 
 def main():
     args = build_parser().parse_args()
     if args.worker:
+        if args.profile_group_lengths < 0:
+            raise SystemExit("Profile group length must be nonnegative")
+        supported = args.method in ("plan_deferred", "plan", "newop", "newop_upstream", "newop_dual", "newop_adaptive")
+        if args.profile_group_lengths and (args.profile_steps < 1 or (args.kind == "plan" and not supported)):
+            raise SystemExit("Grouped profiling requires QLI, plan_deferred, plan or SparseKvPlan, steps >= 1")
         if not args.part_out:
             raise SystemExit("--part-out required for --worker")
         run_worker(args)

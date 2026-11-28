@@ -5,7 +5,7 @@
 1. **正确性。** 对每个 (batch, 序列长度, MTP, 缓存状态)，先让上游 QLI 生成 TopK，再调用算子，把 6 个状态张量和 4 个输出与 CPU 参考逐项比对。任何一个用例不一致都会记为失败。
 2. **性能。** 校验通过后，用 torch_npu profiler 采集链路里各 kernel 的耗时，输出 plan 设备耗时 P50、完整链设备耗时，以及相对原版 QLI 的增量。
 
-`check_echo_decode.py` 另外提供一个不依赖上游的检查：生成合成 TopK，把算子调用捕获成 NPU 图并连续回放 7 步，每一步都和 CPU 参考比较。
+`check_echo_decode.py` 另外提供一个不依赖上游的检查：生成合成 TopK，把算子调用捕获成 NPU 图并连续回放 7 步，每一步都和 CPU 参考比较。`run_decode_check.sh` 用它覆盖 `plan` 的 `echo_lru`（含 MTP 4–7）、`echo_lru_qli` 和 `plan_deferred`。
 
 ## 前置条件
 
@@ -38,14 +38,14 @@ export KV_ORDER_ENV=<保序 INSTALL_DIR>/vendors/gptv2ordered_transformer/bin/se
 
 ```bash
 cd tests
-bash run_decode_check.sh               # 图回放检查，int32 和 int16 两种 htd
+bash run_decode_check.sh               # 图回放检查：plan（含 MTP 4–7）、echo_lru_qli、plan_deferred
 bash run_standard.sh                   # 2 号卡，标准矩阵，三个变体
 bash run_standard.sh 3 --htd-dtype int16          # 分片路径用 int16 htd
 bash run_tiling.sh                     # 长序列形状：batch 32、1M、MTP 0–3，int16 htd
 bash run_tiling.sh plan                # 只测主交付版本
 ```
 
-标准矩阵：GLM-5.2 和构造两种数据 × batch 8、16 × 序列长度 102,400、358,400 × MTP 0、1、3 × 冷重置和热满池约 90% 命中。orchestrator 先分别测原版和保序 QLI，并核对两者选出的 TopK 一致，再逐个跑候选。完整跑一遍约 35–40 分钟，大部分时间花在解析 profiler 的 CSV 上。
+标准矩阵：GLM-5.2 和构造两种数据 × batch 8、16 × 序列长度 102,400、358,400 × MTP 0、1、3 × 冷重置和热满池约 90% 命中。`plan` 支持 `--mtps 0,1,2,3,4,5,6,7`，容量按 MTP 取 4096、4096、8192、8192、16384……（`config.py` 的 `ADAPTIVE_CAPACITY`）。orchestrator 先分别测原版和保序 QLI，并核对两者选出的 TopK 一致，再逐个跑候选。完整跑一遍约 35–40 分钟，大部分时间花在解析 profiler 的 CSV 上。
 
 结果写到 `tests/results/` 下的 `standard/` 或 `tiling/`。先看每个用例的 `golden.ok`，再看耗时。
 

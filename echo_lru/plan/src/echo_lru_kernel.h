@@ -856,11 +856,11 @@ __simt_callee__ __aicore__ inline int32_t WsFinalizeJointRow(
 __simd_vf__ inline void WsFinalizeVf(
     __ubuf__ int32_t* recUb, __ubuf__ int32_t* uniqueUb, __ubuf__ int32_t* ownerUb,
     __ubuf__ int32_t* ctxUb, uint32_t n, uint32_t topkDim, uint32_t effTopk, uint32_t P,
-    uint32_t flatMask) {
+    uint32_t flatBase) {
     using namespace AscendC;
     __ubuf__ uint32_t* recU = reinterpret_cast<__ubuf__ uint32_t*>(recUb);
     Reg::RegTensor<uint32_t> lane, zero, one, max16, i32max;
-    Reg::RegTensor<uint32_t> idx, packed, flat, flatL, flatMaskT, uid, slotU, cs16, csHi, res, resVal;
+    Reg::RegTensor<uint32_t> idx, packed, flat, flatL, flatBaseT, uid, slotU, cs16, csHi, res, resVal;
     Reg::RegTensor<uint32_t> vflag, rank, inc, mc, tmp63;
     Reg::RegTensor<int32_t> tok, ow, zeroI;
     Reg::MaskReg full = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
@@ -870,7 +870,7 @@ __simd_vf__ inline void WsFinalizeVf(
     Reg::Duplicate(one, uint32_t{1});
     Reg::Duplicate(max16, uint32_t{0xFFFF});
 
-    Reg::Duplicate(flatMaskT, flatMask);
+    Reg::Duplicate(flatBaseT, flatBase);
     Reg::Duplicate(i32max, uint32_t{0x7FFFFFFF});
     Reg::Duplicate(zeroI, int32_t{0});
     Reg::Duplicate(mc, uint32_t{0});
@@ -916,7 +916,7 @@ __simd_vf__ inline void WsFinalizeVf(
         Reg::Add(rank, rank, mc, full);
 
         Reg::Select(resVal, i32max, cs16, missM);
-        Reg::And(flatL, flat, flatMaskT, full);
+        Reg::Sub(flatL, flat, flatBaseT, full);
         Reg::Scatter<uint32_t, uint32_t>(
             reinterpret_cast<__ubuf__ uint32_t*>(ownerUb), resVal, flatL, valid);
 
@@ -1408,9 +1408,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(ECHO_WS_VF_THREADS) inline void EchoWsJointF
 #ifndef ECHO_WS_ABLATE_PACK
 
         if (hasNext != 0u) {
-            WsPackRow(nextRow, topkDim, effTopk, P,
-                      nextChunk * (P * topkDim), Pg * topkDim, maxModelLenP1,
-                      posGm, curSlotsGm, ubBase + ECHO_WS_A_OFF);
+            const uint32_t firstLane = nextChunk * P;
+            const uint32_t lanes = Pg - firstLane < P ? Pg - firstLane : P;
+
+            const uint32_t dst = lanes == 1u ? ECHO_WS_B_OFF(topkDim, P) : ECHO_WS_A_OFF;
+            WsPackRow(nextRow, topkDim, effTopk, lanes,
+                      firstLane * topkDim, Pg * topkDim, maxModelLenP1,
+                      posGm, curSlotsGm, ubBase + dst);
         }
 #endif
     }
@@ -1607,11 +1611,9 @@ extern "C" __global__ __aicore__ void echo_lru_kernel(
 
         const uint32_t Pg = specPositions;
         const uint32_t P = (Pg > 4u) ? 4u : Pg;
-        const uint32_t C = Pg / P;
-        const uint32_t validBit = (P == 2u) ? 0b0011u : 0b1111u;
+        const uint32_t C = (Pg + P - 1u) / P;
         const uint32_t aOff = ECHO_WS_A_OFF;
 
-        const uint32_t n = P * effTopk;
         const uint32_t chunkW = P * topkDim;
         const uint32_t flatDim = Pg * topkDim;
         const uint32_t numTokens = R * Pg;
@@ -1626,9 +1628,6 @@ extern "C" __global__ __aicore__ void echo_lru_kernel(
         AscendC::GlobalTensor<int32_t> missRankGmT;
         missRankGmT.SetGlobalBuffer(wsMissRankGm);
 
-        AscendC::DataCopyExtParams cpCur{1, static_cast<uint32_t>(chunkW * sizeof(int32_t)), 0, 0, 0};
-        AscendC::DataCopyExtParams cpMiss{1, static_cast<uint32_t>(n * sizeof(int32_t)), 0, 0, 0};
-
         asc_vf_call<EchoWsPackFrame>(
             dim3(ECHO_WS_VF_THREADS), posGm, curSlotsGm, ubBase,
             rowStart, topkDim, effTopk, P, 0u, Pg * topkDim, maxModelLenP1);
@@ -1640,6 +1639,11 @@ extern "C" __global__ __aicore__ void echo_lru_kernel(
         for (uint32_t row = rowStart; row < rowEnd; ++row) {
             for (uint32_t chunk = 0u; chunk < C; ++chunk) {
                 const uint32_t cbase = chunk * chunkW;
+                const uint32_t remaining = Pg - chunk * P;
+                const uint32_t lanes = remaining < P ? remaining : P;
+                const uint32_t n = lanes * effTopk;
+                AscendC::DataCopyExtParams cpCur{1, lanes * topkDim * 4u, 0, 0, 0};
+                AscendC::DataCopyExtParams cpMiss{1, n * 4u, 0, 0, 0};
                 const uint32_t isLastChunk = (chunk + 1u == C) ? 1u : 0u;
                 const uint32_t hasNext = (isLastChunk != 0u) ? ((row + 1u < rowEnd) ? 1u : 0u) : 1u;
                 const uint32_t nextRow = (isLastChunk != 0u) ? (row + 1u) : row;
@@ -1651,12 +1655,15 @@ extern "C" __global__ __aicore__ void echo_lru_kernel(
                     sortF[aOff + ((P > 3u) ? 6u * topkDim : 0u)]};
                 const uint16_t lens[4] = {static_cast<uint16_t>(effTopk),
                                           static_cast<uint16_t>(effTopk),
-                                          static_cast<uint16_t>((P > 2u) ? effTopk : 0u),
-                                          static_cast<uint16_t>((P > 3u) ? effTopk : 0u)};
+                                          static_cast<uint16_t>((lanes > 2u) ? effTopk : 0u),
+                                          static_cast<uint16_t>((lanes > 3u) ? effTopk : 0u)};
                 uint32_t used[4] = {0u, 0u, 0u, 0u};
 #ifndef ECHO_WS_ABLATE_BUILD
 
-                AscendC::MrgSort<float, false>(sortF[ECHO_WS_B_OFF(topkDim, P)], lists, lens, used, validBit, 1);
+                if (lanes > 1u) {
+                    AscendC::MrgSort<float, false>(sortF[ECHO_WS_B_OFF(topkDim, P)], lists, lens, used,
+                                                   (1u << lanes) - 1u, 1);
+                }
 #endif
                 WsVectorToScalar(pipe);
                 WsScalarToVector(pipe);
@@ -1685,8 +1692,7 @@ extern "C" __global__ __aicore__ void echo_lru_kernel(
 #ifndef ECHO_WS_ABLATE_FINALIZE
 
                 asc_vf_call<WsFinalizeVf>(recUb, uniqueUb, ownerUb, ubBase, n, topkDim,
-                                          effTopk, P,
-                                          (C == 1u) ? 0xFFFFFFFFu : (chunkW - 1u));
+                                          effTopk, lanes, cbase);
 
                 WsVectorToMte3(pipe);
 

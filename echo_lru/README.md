@@ -14,7 +14,7 @@
 
 | 目录 | 定位 | TopK 输入 | 每次调用的 kernel | 容量（槽 / 请求） | 位置数 P |
 |---|---|---|---|---|---|
-| [`plan/`](plan/INTEGRATION.md) | 当前主要交付版本 | 每行有效前缀升序 | 分片形态：prepare、commit；其余形态：k1、k2。都在调用流上 | 1–16384 | 分片形态 1–4；其余 1、2、4、8 |
+| [`plan/`](plan/INTEGRATION.md) | 当前主要交付版本 | 每行有效前缀升序 | 分片形态：prepare、commit；其余形态：k1、k2。都在调用流上 | 1–16384 | 分片形态 1–4；其余 1–8 |
 | [`plan_deferred/`](plan_deferred/INTEGRATION.md) | 储备版本，为后续掩藏准备 | 每行有效前缀升序 | 分片形态：prepare、commit；其余形态：k1、k2′ 在调用流上，k3 默认在侧流 | 1–8192 | 分片形态 1–4；其余 1、2、4 |
 | [`plan_unordered/`](plan_unordered/INTEGRATION.md) | 回退保证 | 任意顺序 | k1、k2，依次在调用流上 | 1–8192 | 实测 1–4 |
 
@@ -35,11 +35,15 @@ P = MTP + 1，是一个请求在一步内预测的位置数；同一请求的所
 
 之前的路径是一个 AIV 包办一个请求的全部工作，batch 小的时候大多数 AIV 空闲。分片把其中最容易并行的查表分了出去。
 
+`plan` 另外提供 `echo_lru_qli` 入口，签名与 `echo_lru` 相同。`echo_lru` 的 `pos` 是上游索引加一（编号 0 保留）；`echo_lru_qli` 直接接受上游的原始有序索引（零基，尾部用 −1 填充），在 prepare 里完成加一，省掉一步独立的转换。它只用于分片形态。
+
 同一条路径上可以选择把 `htd` 从 int32 换成 int16：每一项只是一个候选槽位，命中还要求 `dth[候选槽位]` 等于该 token。这样 `htd` 的体积减半，而且清池时不再需要重写整张表，过期的候选值留到之后被覆盖即可。调用方把 `htd` 张量的 dtype 设为 int16 就启用。
 
 ### 通用路径（其余形态）
 
-不满足分片条件的调用（P = 8、topk 不是 2048、容量大于 8192、启用投机后缀作废）走这条路径：
+不满足分片条件的调用（P 大于 4、topk 不是 2048、容量大于 8192、启用投机后缀作废）走这条路径。P 大于 4 时按 2×4 分块处理：
+
+
 
 1. **k1，查找与分类**（`echo_lru_kernel.h`）。每个 block 负责一段连续的请求。对每个请求，先把 P 行升序 TopK 合成一份升序的去重 token 表（P = 1 直接建表，P > 1 用硬件归并排序后去重）；再沿驻留槽的 LRU 顺序扫描，把每个槽的 token 在表里二分，得到本步命中的槽位；最后写出每个查询的槽位、升序的 miss 清单，以及 victim / survivor / hit 掩码。
 2. **k2，合并、准入与簿记**（`echo_v2_kernel2.cpp`）。按 LRU 顺序淘汰最旧的未命中槽，miss 按 token 升序从空闲栈取槽准入，更新 htd / dth，重建 LRU 顺序，并补齐 miss 清单的输出格式。
@@ -79,6 +83,8 @@ import torch_npu
 torch.ops.load_library("plan/build/libecho_lru_plan.so")
 aiv = torch.ops.sparse_kv_plan_op.echo_lru_core_count()   # 当前设备的向量核数
 ```
+
+`plan` 还注册了 `echo_lru_qli`，参数与 `echo_lru` 相同，区别只在 `pos` 的编号。
 
 接口见各变体的 `INTEGRATION.md`。
 

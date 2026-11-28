@@ -52,6 +52,13 @@ V2_PACKAGES = {
 }
 # Token-domain bounds of the comparison operator's host tiling, per MTP.
 NEWOP_MAX_SEQ = {0: 358400, 1: 358400, 3: 1048576}
+# Capacity per MTP used by the harness: MTP 0-1 -> 4096, MTP 2-3 -> 8192,
+# MTP 4-7 -> 16384 slots per request (P x 2048). The names are kept from the
+# shared harness; the candidates that need ADAPTIVE_ROOT / ADAPTIVE_VENDOR are
+# the comparison operator's and are not part of this repository.
+ADAPTIVE_CAPACITY = dict(enumerate((4096, 4096, 8192, 8192, 16384, 16384, 16384, 16384)))
+ADAPTIVE_ROOT = Path(os.environ.get("KV_NEWOP_ADAPTIVE_ROOT", str(HERE / "build/newop-adaptive")))
+ADAPTIVE_VENDOR = ADAPTIVE_ROOT / "vendors/sparsekvplan_transformer"
 
 # ---------------------------------------------------------------------------
 # Candidate matrix

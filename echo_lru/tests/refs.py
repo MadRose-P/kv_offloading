@@ -143,7 +143,16 @@ def _cache_save(name: str, obj):
 
 def build_key_template(batch_max: int, seq_len: int, device, seed: int = SEED):
     name = f"glm_{seq_len}_{batch_max}_{seed}.pt"
-    cached = _cache_load(name)
+    pool = os.environ.get("KV_GLM_KEY_POOL")
+    if pool:
+        pages = math.ceil(seq_len / PAGE)
+        num_blocks = batch_max * pages
+        raw = torch.load(pool, map_location="cpu", weights_only=True, mmap=True)
+        if raw.dtype != torch.uint8 or raw.ndim != 2 or raw.shape[1] != page_bytes() or len(raw) < num_blocks:
+            raise ValueError(f"GLM key pool {pool} cannot supply {num_blocks} packed pages")
+        cached = raw[:num_blocks]
+    else:
+        cached = _cache_load(name)
     if cached is None:
         raw, pages = build_key_template_cpu(batch_max, seq_len, seed)
         _cache_save(name, raw)
